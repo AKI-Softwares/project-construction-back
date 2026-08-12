@@ -53,6 +53,7 @@ export const PERMISSIONS = [
   { action: "visits:read", resource: "visits", operation: "read" },
   { action: "visits:create", resource: "visits", operation: "create" },
   { action: "visits:update", resource: "visits", operation: "update" },
+  { action: "visits:perform", resource: "visits", operation: "perform" },
 
   {
     action: "non-conformities:read",

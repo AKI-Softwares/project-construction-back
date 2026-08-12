@@ -5,7 +5,6 @@ import type {
   ChecklistParams,
   ChecklistQuery,
   UpdateChecklistInput,
-  CreateVisitInput,
   ChecklistItemParams,
 } from "./checklist.schema.js";
 
@@ -52,17 +51,13 @@ export class ChecklistController {
   }
 
   async createVisit(
-    request: FastifyRequest<{
-      Params: ChecklistParams;
-      Body: CreateVisitInput;
-    }>,
+    request: FastifyRequest<{ Params: ChecklistParams }>,
     reply: FastifyReply,
   ) {
     const createdById = Number(request.user.sub);
     const companyId = getTenantId(request);
     const visit = await this.service.createVisit(
       request.params.id,
-      request.body,
       createdById,
       companyId,
     );

@@ -1,7 +1,8 @@
 import { HttpError } from "../../shared/errors/http-error.js";
 import { deleteCloudinaryPhoto, uploadSignature } from "../../shared/storage/cloudinary.js";
 import { logAudit } from "../../shared/audit/audit-log.js";
-import { sendPushToUsers, sendPushToCompanyInspectors } from "../../shared/push/push-notification.js";
+import { sendPushToUsers } from "../../shared/push/push-notification.js";
+import { pickInspector } from "../../shared/visit/inspector-distribution.js";
 import { generateVisitReport, type VisitReportData } from "../../shared/pdf/visit-report.js";
 import { prisma } from "../../shared/infra/database/prisma.js";
 import type { VisitRepository } from "./visit.repository.js";
@@ -306,18 +307,16 @@ export class VisitService {
     if (ncItemIds.length === 0) {
       throw new HttpError(400, "Parent visit has no open non-conformities to reinspect.");
     }
+    const inspectorId = await pickInspector(companyId);
     const visit = await this.repo.createReinspection(
       { id: parent.id, checklistId: parent.checklistId, companyId },
       createdById,
       ncItemIds,
-      input,
+      inspectorId,
+      input.scheduledFor ? new Date(input.scheduledFor) : undefined,
     );
-    void logAudit({ companyId, userId: createdById, entityType: "Visit", entityId: visit.id, action: "REINSPECTION_CREATED", after: { parentVisitId, inspectorId: input.inspectorId ?? null } });
-    if (input.inspectorId !== undefined) {
-      void sendPushToUsers([input.inspectorId], { title: "Nova re-inspeção atribuída", body: `Apt ${visit.checklist.apartment.identifier} — ${visit.checklist.apartment.building.name}`, data: { visitId: visit.id } });
-    } else {
-      void sendPushToCompanyInspectors(companyId, { title: "Re-inspeção disponível", body: `Apt ${visit.checklist.apartment.identifier} — ${visit.checklist.apartment.building.name}`, data: { visitId: visit.id } });
-    }
+    void logAudit({ companyId, userId: createdById, entityType: "Visit", entityId: visit.id, action: "REINSPECTION_CREATED", after: { parentVisitId, inspectorId } });
+    void sendPushToUsers([inspectorId], { title: "Nova re-inspeção atribuída", body: `Apt ${visit.checklist.apartment.identifier} — ${visit.checklist.apartment.building.name}`, data: { visitId: visit.id } });
     const { checklist, ...rest } = visit;
     return { ...rest, apartment: checklist.apartment };
   }
@@ -345,15 +344,19 @@ export class VisitService {
   async assignInspector(visitId: number, companyId: number, inspectorId: number) {
     const visit = await this.repo.findById(visitId, companyId);
     if (!visit) throw new HttpError(404, "Vistoria não encontrada.");
-    if (visit.type !== "REINSPECTION") {
-      throw new HttpError(400, "Apenas re-inspeções podem ter inspetor atribuído por este endpoint.");
-    }
     if (visit.status === "FINALIZED") {
       throw new HttpError(400, "Não é possível atribuir inspetor a uma vistoria finalizada.");
     }
 
-    const inspector = await prisma.user.findFirst({ where: { id: inspectorId, companyId }, select: { id: true } });
-    if (!inspector) throw new HttpError(422, "Inspetor não encontrado nesta empresa.");
+    const inspector = await prisma.user.findFirst({
+      where: {
+        id: inspectorId,
+        companyId,
+        role: { permissions: { some: { action: "visits:perform" } } },
+      },
+      select: { id: true },
+    });
+    if (!inspector) throw new HttpError(422, "Usuário não encontrado ou não é um vistoriador desta empresa.");
 
     const updated = await this.repo.assignInspector(visitId, companyId, inspectorId);
     const { checklist, ...rest } = updated;

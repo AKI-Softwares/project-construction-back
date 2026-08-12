@@ -13,9 +13,7 @@ export const updateChecklistSchema = z.object({
   status: z.enum(["PENDING", "FINALIZED"]).optional(),
 });
 
-export const createVisitSchema = z.object({
-  inspectorId: z.number().int().positive(),
-});
+export const createVisitSchema = z.object({});
 
 export type ChecklistParams = z.infer<typeof checklistParamsSchema>;
 export type ChecklistQuery = z.infer<typeof checklistQuerySchema>;

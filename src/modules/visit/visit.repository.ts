@@ -1,5 +1,5 @@
 import { prisma } from "../../shared/infra/database/prisma.js";
-import type { FinalizeVisitInput, CreateReinspectionInput, VisitListQuery } from "./visit.schema.js";
+import type { FinalizeVisitInput, VisitListQuery } from "./visit.schema.js";
 
 const VISIT_LIST_SELECT = {
   id: true,
@@ -275,7 +275,8 @@ export class VisitRepository {
     parentVisit: { id: number; checklistId: number; companyId: number },
     createdById: number,
     ncChecklistItemIds: number[],
-    input: CreateReinspectionInput,
+    inspectorId: number,
+    scheduledFor?: Date,
   ) {
     return prisma.$transaction(async (tx) => {
       const visit = await tx.visit.create({
@@ -285,8 +286,8 @@ export class VisitRepository {
           createdById,
           type: "REINSPECTION",
           parentVisitId: parentVisit.id,
-          ...(input.inspectorId !== undefined && { inspectorId: input.inspectorId }),
-          ...(input.scheduledFor !== undefined && { scheduledFor: new Date(input.scheduledFor) }),
+          inspectorId,
+          ...(scheduledFor !== undefined && { scheduledFor }),
         },
         select: VISIT_MINE_SELECT,
       });

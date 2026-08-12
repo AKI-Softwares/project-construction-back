@@ -1,10 +1,8 @@
 import { Prisma } from "../../../generated/prisma/client.js";
 import { HttpError } from "../../shared/errors/http-error.js";
+import { pickInspector } from "../../shared/visit/inspector-distribution.js";
 import type { ChecklistRepository } from "./checklist.repository.js";
-import type {
-  UpdateChecklistInput,
-  CreateVisitInput,
-} from "./checklist.schema.js";
+import type { UpdateChecklistInput } from "./checklist.schema.js";
 
 export class ChecklistService {
   constructor(private repo: ChecklistRepository) {}
@@ -53,7 +51,6 @@ export class ChecklistService {
 
   async createVisit(
     checklistId: number,
-    input: CreateVisitInput,
     createdById: number,
     companyId: number,
   ) {
@@ -67,10 +64,7 @@ export class ChecklistService {
       (v) => v.status === "NOT_STARTED" || v.status === "ONGOING",
     );
     if (activeVisit) {
-      throw new HttpError(
-        409,
-        "A visit is already in progress for this checklist.",
-      );
+      throw new HttpError(409, "A visit is already in progress for this checklist.");
     }
 
     const items = await this.repo.findPendingOrNokItems(checklistId);
@@ -78,19 +72,18 @@ export class ChecklistService {
       throw new HttpError(409, "No items to inspect in this checklist.");
     }
 
+    const inspectorId = await pickInspector(companyId);
+
     try {
       return await this.repo.createVisitWithItems(
         checklistId,
-        input.inspectorId,
+        inspectorId,
         createdById,
         items.map((i) => i.id),
         companyId,
       );
     } catch (e) {
-      if (
-        e instanceof Prisma.PrismaClientKnownRequestError &&
-        e.code === "P2003"
-      ) {
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2003") {
         throw new HttpError(422, "Inspector not found.");
       }
       throw e;
