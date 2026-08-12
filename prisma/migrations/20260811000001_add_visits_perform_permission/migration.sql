@@ -7,5 +7,5 @@ INSERT INTO "_RolePermissions" ("A", "B")
 SELECT p_new.id, rp."B"
 FROM "_RolePermissions" rp
 JOIN "Permission" p_upd ON p_upd.id = rp."A" AND p_upd.action = 'visits:update'
-CROSS JOIN "Permission" p_new ON p_new.action = 'visits:perform'
+JOIN "Permission" p_new ON p_new.action = 'visits:perform'
 ON CONFLICT DO NOTHING;
