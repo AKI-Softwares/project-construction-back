@@ -114,7 +114,7 @@ export const visitRoutes: FastifyPluginAsyncZod = async (app) => {
     "/:id/reinspection",
     {
       schema: { params: visitParamsSchema, body: createReinspectionSchema },
-      preHandler: [app.authenticate, requireCompanyAdmin],
+      preHandler: [app.authenticate, checkPermission("visits:perform")],
     },
     controller.createReinspection.bind(controller),
   );

@@ -78,6 +78,8 @@ export const PERMISSIONS = [
 
   { action: "photos:create", resource: "photos", operation: "create" },
   { action: "photos:delete", resource: "photos", operation: "delete" },
+
+  { action: "reports:read", resource: "reports", operation: "read" },
 ] as const;
 
 export type PermissionAction = (typeof PERMISSIONS)[number]["action"];

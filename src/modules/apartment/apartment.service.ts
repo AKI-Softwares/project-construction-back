@@ -98,12 +98,18 @@ export class ApartmentService {
     const apartment = await this.repo.findById(id, companyId);
     if (!apartment) throw new HttpError(404, "Apartment not found.");
     const checklist = await this.repo.findChecklistByApartmentId(id);
-    if (checklist)
+    if (!checklist) {
+      await this.repo.delete(id);
+      return;
+    }
+    const visitCount = await this.repo.countVisitsByChecklistId(checklist.id);
+    if (visitCount > 0) {
       throw new HttpError(
         409,
-        "Apartment has a checklist and cannot be deleted.",
+        "Apartment has visit history and cannot be deleted.",
       );
-    await this.repo.delete(id);
+    }
+    await this.repo.deleteWithChecklist(id, checklist.id);
   }
 
   async updateRoomName(

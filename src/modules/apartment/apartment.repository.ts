@@ -170,6 +170,18 @@ export class ApartmentRepository {
     return prisma.apartment.delete({ where: { id }, select: { id: true } });
   }
 
+  async countVisitsByChecklistId(checklistId: number) {
+    return prisma.visit.count({ where: { checklistId } });
+  }
+
+  async deleteWithChecklist(apartmentId: number, checklistId: number) {
+    await prisma.$transaction([
+      prisma.checklistItem.deleteMany({ where: { checklistId } }),
+      prisma.checklist.delete({ where: { id: checklistId } }),
+      prisma.apartment.delete({ where: { id: apartmentId } }),
+    ]);
+  }
+
   async findApartmentRoom(apartmentId: number, roomId: number) {
     return prisma.apartmentRoom.findFirst({
       where: { id: roomId, apartmentId },
