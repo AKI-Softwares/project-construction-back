@@ -36,6 +36,14 @@ enum EvaluationStatus {
   NOK
 }
 
+enum RevisitValidationStatus {
+  PENDING_AI
+  AI_APPROVED
+  NEEDS_HUMAN
+  HUMAN_APPROVED
+  HUMAN_REJECTED
+}
+
 enum CompanyStatus {
   PENDING
   ACTIVE
@@ -65,6 +73,8 @@ model Company {
   nonConformities  NonConformity[]
   photos           Photo[]
   metricsSnapshots MetricsSnapshot[]
+  revisitPhotos RevisitPhoto[]
+  revisitValidations RevisitValidation[]
 
   @@map("Company")
 }
@@ -84,6 +94,7 @@ model User {
   visitsAsInspector        Visit[]          @relation("VisitInspector")
   visitsCreated            Visit[]          @relation("VisitCreatedBy")
   resolvedNonConformities  NonConformity[]  @relation("NCResolvedBy")
+  revisitReviews RevisitValidation[] @relation("RevisitReviewedBy")
   passwordResetToken       PasswordResetToken?
   pushTokens               PushToken[]
   createdAt           DateTime    @default(now()) @map("created_at") @db.Timestamptz
@@ -339,6 +350,8 @@ model VisitItem {
   visit           Visit             @relation(fields: [visitId], references: [id], onDelete: Cascade)
   checklistItem   ChecklistItem     @relation(fields: [checklistItemId], references: [id], onDelete: Restrict)
   nonConformity   NonConformity?
+  revisitPhotos RevisitPhoto[]
+  revisitValidation RevisitValidation?
 
   @@unique([visitId, checklistItemId])
   @@index([checklistItemId])
@@ -358,6 +371,7 @@ model NonConformity {
   visitItem    VisitItem @relation(fields: [visitItemId], references: [id], onDelete: Cascade)
   resolvedBy   User?     @relation("NCResolvedBy", fields: [resolvedById], references: [id])
   photos       Photo[]
+  revisitValidations RevisitValidation[]
 
   @@index([companyId])
   @@index([resolvedById])
@@ -377,6 +391,47 @@ model Photo {
   @@index([nonConformityId])
   @@index([companyId])
   @@map("Photo")
+}
+
+// "After" photos taken by the inspector during a reinspection (NC "before" photos stay in Photo)
+model RevisitPhoto {
+  id          Int       @id @default(autoincrement())
+  visitItemId Int       @map("visit_item_id")
+  url         String    @db.VarChar(500)
+  publicId    String    @map("public_id") @db.VarChar(255)
+  uploadedAt  DateTime  @default(now()) @map("uploaded_at") @db.Timestamptz
+  companyId   Int       @map("company_id")
+  company     Company   @relation(fields: [companyId], references: [id])
+  visitItem   VisitItem @relation(fields: [visitItemId], references: [id], onDelete: Cascade)
+
+  @@index([visitItemId])
+  @@index([companyId])
+  @@map("RevisitPhoto")
+}
+
+model RevisitValidation {
+  id              Int                     @id @default(autoincrement())
+  visitItemId     Int                     @unique @map("visit_item_id")
+  nonConformityId Int                     @map("non_conformity_id")
+  status          RevisitValidationStatus @default(PENDING_AI)
+  aiResult        Json?                   @map("ai_result")
+  attempts        Int                     @default(0)
+  analyzedAt      DateTime?               @map("analyzed_at") @db.Timestamptz
+  reviewedById    Int?                    @map("reviewed_by_id")
+  reviewedAt      DateTime?               @map("reviewed_at") @db.Timestamptz
+  reviewNote      String?                 @map("review_note") @db.Text
+  companyId       Int                     @map("company_id")
+  company         Company                 @relation(fields: [companyId], references: [id])
+  createdAt       DateTime                @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  visitItem       VisitItem               @relation(fields: [visitItemId], references: [id], onDelete: Cascade)
+  nonConformity   NonConformity           @relation(fields: [nonConformityId], references: [id], onDelete: Cascade)
+  reviewedBy      User?                   @relation("RevisitReviewedBy", fields: [reviewedById], references: [id])
+
+  @@index([status, updatedAt])
+  @@index([companyId])
+  @@index([nonConformityId])
+  @@map("RevisitValidation")
 }
 
 model PushToken {

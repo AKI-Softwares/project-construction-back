@@ -14,6 +14,9 @@ const envSchema = z.object({
   RESEND_API_KEY: z.string().default(''),
   EMAIL_FROM: z.string().default(''),
   CRON_SECRET: z.string().min(16),
+  IMAGE_ANALIZER: z.string().default(""),
+  AI_VALIDATION_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.8),
+  AI_VALIDATION_MODEL: z.string().min(1).default("gemini-2.5-flash"),
 });
 
 export const env = envSchema.parse(process.env);
