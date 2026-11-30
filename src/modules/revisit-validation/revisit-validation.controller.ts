@@ -16,8 +16,8 @@ export class RevisitValidationController {
     return reply.status(204).send();
   }
 
-  async reject(request: FastifyRequest<{ Params: { id: number }; Body: RejectBody }>, reply: FastifyReply) {
-    await this.service.reject(request.params.id, getTenantId(request), Number(request.user.sub), request.body.note);
+  async reject(request: FastifyRequest<{ Params: { id: number }; Body: RejectBody | null | undefined }>, reply: FastifyReply) {
+    await this.service.reject(request.params.id, getTenantId(request), Number(request.user.sub), request.body?.note);
     return reply.status(204).send();
   }
 
