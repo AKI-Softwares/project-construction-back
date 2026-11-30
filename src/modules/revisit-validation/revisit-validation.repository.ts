@@ -106,7 +106,10 @@ export class RevisitValidationRepository {
   }
 
   async deleteByItem(visitItemId: number) {
-    await prisma.revisitValidation.deleteMany({ where: { visitItemId } });
+    // Never delete an approved row: the NC is already resolved and the ChecklistItem is OK.
+    await prisma.revisitValidation.deleteMany({
+      where: { visitItemId, status: { in: ["PENDING_AI", "NEEDS_HUMAN", "HUMAN_REJECTED"] } },
+    });
   }
 
   async findForAnalysis(id: number) {
@@ -168,7 +171,7 @@ export class RevisitValidationRepository {
 
   /**
    * Approval transaction shared by AI and human approval: marks the validation,
-   * resolves the NC, sets the ChecklistItem to OK and finalizes the checklist when everything is OK.
+   * resolves the NC (only if still unresolved), sets the ChecklistItem to OK and finalizes the checklist when everything is OK.
    * The validation write is conditional on expectedStatus; returns false (and rolls back) when stale.
    */
   async applyApproval(params: {
@@ -194,8 +197,9 @@ export class RevisitValidationRepository {
           },
         });
         if (updated.count === 0) throw new StaleValidationError();
-        await tx.nonConformity.update({
-          where: { id: params.nonConformityId },
+        // Do not overwrite an NC that was already resolved by hand (keeps its resolvedAt/resolvedById).
+        await tx.nonConformity.updateMany({
+          where: { id: params.nonConformityId, resolvedAt: null },
           data: { resolvedAt: now, resolvedById: params.reviewerId },
         });
         await tx.checklistItem.update({

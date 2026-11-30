@@ -3,6 +3,7 @@ import { env } from "../config/env.js";
 
 export const MAX_IMAGES_PER_SIDE = 4;
 const GEMINI_TIMEOUT_MS = 45_000;
+export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 export interface RevisitAnalysisInput {
   ncDescription: string;
@@ -63,10 +64,19 @@ export class GeminiImageAnalyzer implements ImageAnalyzer {
   constructor(private readonly fetchFn: typeof fetch = fetch) {}
 
   private async toInlinePart(url: string) {
-    const res = await this.fetchFn(url, { signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS) });
+    const res = await this.fetchFn(url, {
+      signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+      redirect: "error",
+    });
     if (!res.ok) throw new Error(`Image download failed: ${res.status}`);
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
+      throw new Error("Image too large.");
+    }
     const mimeType = res.headers.get("content-type")?.split(";")[0] ?? "image/jpeg";
-    const data = Buffer.from(await res.arrayBuffer()).toString("base64");
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > MAX_IMAGE_BYTES) throw new Error("Image too large.");
+    const data = Buffer.from(buf).toString("base64");
     return { inline_data: { mime_type: mimeType, data } };
   }
 

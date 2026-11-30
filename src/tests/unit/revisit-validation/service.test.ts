@@ -12,6 +12,12 @@ vi.mock("../../../shared/storage/cloudinary.js", () => ({
   CLOUDINARY_PHOTO_FOLDER: "home/checkobra",
   generateUploadParams: vi.fn(() => ({ signature: "s" })),
   deleteCloudinaryPhoto: vi.fn(),
+  isCloudinaryUrl: (url: string) => url.startsWith("https://res.cloudinary.com/demo/"),
+  assertCloudinaryUrl: (url: string) => {
+    if (!url.startsWith("https://res.cloudinary.com/demo/") || !url.includes("home/checkobra/abc")) {
+      throw new HttpError(400, "Invalid photo URL.");
+    }
+  },
 }));
 
 import { RevisitValidationService, MAX_ATTEMPTS } from "../../../modules/revisit-validation/revisit-validation.service.js";
@@ -30,11 +36,11 @@ const pending = {
   attempts: 0,
   companyId: 1,
   nonConformityId: 50,
-  nonConformity: { description: "Rejunte", photos: [{ url: "b.jpg" }] },
+  nonConformity: { description: "Rejunte", photos: [{ url: "https://res.cloudinary.com/demo/b.jpg" }] },
   visitItem: {
     id: 9,
     visit: { inspectorId: 3 },
-    revisitPhotos: [{ url: "a.jpg" }],
+    revisitPhotos: [{ url: "https://res.cloudinary.com/demo/a.jpg" }],
     checklistItem: {
       id: 11,
       checklistId: 12,
@@ -106,6 +112,43 @@ describe("analyze", () => {
     const repo = makeRepo({ incrementAttempts: vi.fn().mockResolvedValue(MAX_ATTEMPTS) });
     const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockRejectedValue(new Error("boom"))), 0.8);
     await svc.analyze(7);
+    expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, "PENDING_AI");
+  });
+
+  it("filters non-Cloudinary URLs out before calling the analyzer", async () => {
+    const repo = makeRepo({
+      findForAnalysis: vi.fn().mockResolvedValue({
+        ...pending,
+        nonConformity: {
+          description: "x",
+          photos: [{ url: "http://169.254.169.254/x" }, { url: "https://res.cloudinary.com/demo/b.jpg" }],
+        },
+      }),
+    });
+    const fn = vi.fn().mockResolvedValue(analysis);
+    await new RevisitValidationService(repo, analyzerOf(fn), 0.8).analyze(7);
+    expect(fn).toHaveBeenCalledWith(expect.objectContaining({ beforeUrls: ["https://res.cloudinary.com/demo/b.jpg"] }));
+  });
+
+  it("goes straight to NEEDS_HUMAN (no attempts burned) when no valid URL remains", async () => {
+    const repo = makeRepo({
+      findForAnalysis: vi.fn().mockResolvedValue({
+        ...pending,
+        nonConformity: { description: "x", photos: [{ url: "http://internal/x" }] },
+      }),
+    });
+    const fn = vi.fn();
+    await new RevisitValidationService(repo, analyzerOf(fn), 0.8).analyze(7);
+    expect(fn).not.toHaveBeenCalled();
+    expect(repo.incrementAttempts).not.toHaveBeenCalled();
+    expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, "PENDING_AI");
+  });
+
+  it("goes straight to NEEDS_HUMAN when the NC has no photos", async () => {
+    const repo = makeRepo({
+      findForAnalysis: vi.fn().mockResolvedValue({ ...pending, nonConformity: { description: "x", photos: [] } }),
+    });
+    await new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8).analyze(7);
     expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, "PENDING_AI");
   });
 
@@ -203,6 +246,19 @@ describe("retryPending", () => {
     const r = await svc.retryPending();
     expect(r.processed).toBe(2);
     expect(repo.findForAnalysis).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps going when one analysis throws", async () => {
+    const findForAnalysis = vi.fn()
+      .mockRejectedValueOnce(new Error("db down"))
+      .mockResolvedValueOnce(pending);
+    const repo = makeRepo({ findForAnalysis, findStalePending: vi.fn().mockResolvedValue([{ id: 7 }, { id: 8 }]) });
+    const analyzer = analyzerOf(vi.fn().mockResolvedValue(analysis));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const r = await new RevisitValidationService(repo, analyzer, 0.8).retryPending();
+    expect(r.processed).toBe(2);
+    expect(findForAnalysis).toHaveBeenCalledTimes(2);
+    expect(repo.applyApproval).toHaveBeenCalledTimes(1);
   });
 });
 

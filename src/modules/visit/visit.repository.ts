@@ -90,6 +90,7 @@ const VISIT_DETAIL_SELECT = {
           },
         },
       },
+      revisitValidation: { select: { status: true } },
       nonConformity: {
         select: {
           id: true,

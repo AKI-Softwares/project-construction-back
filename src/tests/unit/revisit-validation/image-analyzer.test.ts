@@ -9,6 +9,7 @@ import {
   parseRevisitAnalysis,
   GeminiImageAnalyzer,
   MAX_IMAGES_PER_SIDE,
+  MAX_IMAGE_BYTES,
 } from "../../../shared/ai/image-analyzer.js";
 
 const input = {
@@ -107,5 +108,32 @@ describe("GeminiImageAnalyzer", () => {
     const analyzer = new GeminiImageAnalyzer(fakeFetch(goodBody));
     await expect(analyzer.analyzeRevisit({ ...input, afterUrls: [] })).rejects.toThrow();
     await expect(analyzer.analyzeRevisit({ ...input, beforeUrls: [] })).rejects.toThrow();
+  });
+
+  it("fetches images with redirect: error", async () => {
+    const f = fakeFetch(goodBody);
+    await new GeminiImageAnalyzer(f).analyzeRevisit(input);
+    const imageCalls = (f as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (c) => !String(c[0]).includes("generativelanguage"),
+    );
+    expect(imageCalls.length).toBeGreaterThan(0);
+    for (const c of imageCalls) expect((c[1] as RequestInit).redirect).toBe("error");
+  });
+
+  it("rejects an image whose content-length exceeds the cap", async () => {
+    const f = vi.fn(async () =>
+      new Response(new Uint8Array([1]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg", "content-length": String(MAX_IMAGE_BYTES + 1) },
+      }),
+    ) as unknown as typeof fetch;
+    await expect(new GeminiImageAnalyzer(f).analyzeRevisit(input)).rejects.toThrow(/too large/);
+  });
+
+  it("rejects an image whose downloaded body exceeds the cap (no content-length)", async () => {
+    const f = vi.fn(async () =>
+      new Response(new Uint8Array(MAX_IMAGE_BYTES + 1), { status: 200, headers: { "content-type": "image/jpeg" } }),
+    ) as unknown as typeof fetch;
+    await expect(new GeminiImageAnalyzer(f).analyzeRevisit(input)).rejects.toThrow(/too large/);
   });
 });

@@ -161,12 +161,17 @@ export class VisitService {
       );
     }
 
-    // In a reinspection the ChecklistItem becomes OK only when its validation is approved.
+    // In a reinspection an OK item with a non-approved validation stays NOK until approved.
+    // OK items without a validation (parent NC resolved by hand) or already approved are applied as OK.
     const isReinspection = visit.type === "REINSPECTION";
+    const awaitingApproval = (i: (typeof visit.items)[number]) => {
+      const v = i.revisitValidation?.status;
+      return isReinspection && i.status === "OK" && !!v && v !== "AI_APPROVED" && v !== "HUMAN_APPROVED";
+    };
     const evaluatedItems = visit.items
       .filter(
         (i): i is typeof i & { status: "OK" | "NOK" } =>
-          i.status !== null && !(isReinspection && i.status === "OK"),
+          i.status !== null && !awaitingApproval(i),
       )
       .map((i) => ({ checklistItemId: i.checklistItemId, status: i.status }));
 

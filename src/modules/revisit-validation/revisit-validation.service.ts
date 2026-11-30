@@ -12,6 +12,8 @@ import {
   generateUploadParams,
   deleteCloudinaryPhoto,
   CLOUDINARY_PHOTO_FOLDER,
+  assertCloudinaryUrl,
+  isCloudinaryUrl,
   type UploadParams,
 } from "../../shared/storage/cloudinary.js";
 import { decideValidation } from "./revisit-validation.rules.js";
@@ -69,13 +71,21 @@ export class RevisitValidationService implements RevisitValidationHook {
     if (!v || v.status !== "PENDING_AI") return;
 
     const rs = v.visitItem.checklistItem.apartmentRoomService;
+    // Legacy rows were never validated: only fetch our own Cloudinary assets (SSRF guard).
+    const beforeUrls = v.nonConformity.photos.map((p) => p.url).filter((u) => isCloudinaryUrl(u));
+    const afterUrls = v.visitItem.revisitPhotos.map((p) => p.url).filter((u) => isCloudinaryUrl(u));
+    if (beforeUrls.length === 0 || afterUrls.length === 0) {
+      // Deterministic failure: retrying cannot help, hand over to a human right away.
+      await this.repo.setNeedsHuman(v.id, "PENDING_AI");
+      return;
+    }
     try {
       const result = await this.analyzer.analyzeRevisit({
         ncDescription: v.nonConformity.description,
         roomName: rs.apartmentRoom.name,
         serviceName: rs.service.name,
-        beforeUrls: v.nonConformity.photos.map((p) => p.url),
-        afterUrls: v.visitItem.revisitPhotos.map((p) => p.url),
+        beforeUrls,
+        afterUrls,
       });
 
       if (decideValidation(result, this.threshold) === "AI_APPROVED") {
@@ -111,7 +121,13 @@ export class RevisitValidationService implements RevisitValidationHook {
   async retryPending(): Promise<{ processed: number }> {
     const olderThan = new Date(Date.now() - STALE_PENDING_MINUTES * 60_000);
     const stale = await this.repo.findStalePending(olderThan, RETRY_BATCH);
-    for (const { id } of stale) await this.analyze(id);
+    for (const { id } of stale) {
+      try {
+        await this.analyze(id);
+      } catch (err) {
+        console.error(`[revisit-validation] retry failed for ${id}:`, err);
+      }
+    }
     return { processed: stale.length };
   }
 
@@ -183,35 +199,11 @@ export class RevisitValidationService implements RevisitValidationHook {
     return generateUploadParams();
   }
 
-  /** SSRF guard: the analyzer later fetches stored URLs server-side, so only our Cloudinary assets are allowed. */
-  private assertCloudinaryUrl(url: string, publicId: string): void {
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      throw new HttpError(400, "Invalid photo URL.");
-    }
-    let path: string;
-    try {
-      path = decodeURIComponent(parsed.pathname);
-    } catch {
-      throw new HttpError(400, "Invalid photo URL.");
-    }
-    if (
-      parsed.protocol !== "https:" ||
-      parsed.hostname !== "res.cloudinary.com" ||
-      !parsed.pathname.startsWith("/" + env.CLOUDINARY_CLOUD_NAME + "/") ||
-      !path.includes(publicId)
-    ) {
-      throw new HttpError(400, "Invalid photo URL.");
-    }
-  }
-
   async confirmPhoto(visitItemId: number, url: string, publicId: string, companyId: number) {
     if (!publicId.startsWith(CLOUDINARY_PHOTO_FOLDER + "/")) {
       throw new HttpError(400, "Invalid publicId.");
     }
-    this.assertCloudinaryUrl(url, publicId);
+    assertCloudinaryUrl(url, publicId);
     await this.loadEditableItem(visitItemId, companyId);
     if ((await this.repo.countPhotos(visitItemId)) >= MAX_REVISIT_PHOTOS) {
       throw new HttpError(422, `Maximum of ${MAX_REVISIT_PHOTOS} photos per item.`);

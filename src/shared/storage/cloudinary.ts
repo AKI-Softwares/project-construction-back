@@ -1,5 +1,6 @@
 import { v2 as cloudinary } from "cloudinary";
 import { env } from "../config/env.js";
+import { HttpError } from "../errors/http-error.js";
 
 export const CLOUDINARY_PHOTO_FOLDER = "home/checkobra";
 
@@ -80,4 +81,35 @@ export async function deleteCloudinaryPhoto(publicId: string): Promise<void> {
   if (result.result !== "ok" && result.result !== "not found") {
     throw new Error(`Cloudinary delete failed: ${result.result}`);
   }
+}
+
+/**
+ * Non-throwing SSRF guard: true only for https://res.cloudinary.com/<our cloud>/... URLs
+ * (and, when publicId is given, whose decoded path contains it).
+ */
+export function isCloudinaryUrl(url: string, publicId?: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname !== "res.cloudinary.com" ||
+    !parsed.pathname.startsWith("/" + env.CLOUDINARY_CLOUD_NAME + "/")
+  ) {
+    return false;
+  }
+  if (publicId === undefined) return true;
+  try {
+    return decodeURIComponent(parsed.pathname).includes(publicId);
+  } catch {
+    return false;
+  }
+}
+
+/** SSRF guard: stored photo URLs are later fetched server-side, so only our Cloudinary assets are allowed. */
+export function assertCloudinaryUrl(url: string, publicId: string): void {
+  if (!isCloudinaryUrl(url, publicId)) throw new HttpError(400, "Invalid photo URL.");
 }

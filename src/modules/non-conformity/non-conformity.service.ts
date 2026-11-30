@@ -1,6 +1,6 @@
 import { fileTypeFromBuffer } from "file-type";
 import { HttpError } from "../../shared/errors/http-error.js";
-import { uploadPhoto, deleteCloudinaryPhoto, generateUploadParams, CLOUDINARY_PHOTO_FOLDER, type UploadParams } from "../../shared/storage/cloudinary.js";
+import { uploadPhoto, deleteCloudinaryPhoto, generateUploadParams, CLOUDINARY_PHOTO_FOLDER, assertCloudinaryUrl, type UploadParams } from "../../shared/storage/cloudinary.js";
 import { logAudit } from "../../shared/audit/audit-log.js";
 import { sendPushToUsers } from "../../shared/push/push-notification.js";
 import type { NonConformityRepository } from "./non-conformity.repository.js";
@@ -134,6 +134,7 @@ export class NonConformityService {
     if (!publicId.startsWith(CLOUDINARY_PHOTO_FOLDER + "/")) {
       throw new HttpError(400, "publicId inválido.");
     }
+    assertCloudinaryUrl(url, publicId);
     const nc = await this.repo.findById(ncId, companyId);
     if (!nc) throw new HttpError(404, "Não conformidade não encontrada.");
     if (nc.visitItem.visit.status === "FINALIZED") {

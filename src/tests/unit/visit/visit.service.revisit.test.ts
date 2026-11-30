@@ -103,12 +103,40 @@ describe("finalize", () => {
     return v;
   }
 
-  it("skips OK items of a REINSPECTION (ChecklistItem becomes OK only on approval)", async () => {
-    const repo = makeRepo(finalizable("REINSPECTION"));
+  function withValidation(status: string | null) {
+    const v = finalizable("REINSPECTION");
+    (v.items[0] as Record<string, unknown>).revisitValidation = status === null ? null : { status };
+    return v;
+  }
+  const applied = async (v: unknown) => {
+    const repo = makeRepo(v);
     await new VisitService(repo).finalizeVisit(1, { status: "FINALIZED" }, 5, 1);
-    const items = (repo.applyFinalization as ReturnType<typeof vi.fn>).mock.calls[0]![2];
-    expect(items).toEqual([{ checklistItemId: 13, status: "NOK" }]);
+    return (repo.applyFinalization as ReturnType<typeof vi.fn>).mock.calls[0]![2];
+  };
+
+  it("applies an OK item of a REINSPECTION that has no validation (NC resolved by hand)", async () => {
+    expect(await applied(withValidation(null))).toEqual([
+      { checklistItemId: 11, status: "OK" },
+      { checklistItemId: 13, status: "NOK" },
+    ]);
   });
+
+  it.each(["PENDING_AI", "NEEDS_HUMAN", "HUMAN_REJECTED"])(
+    "skips an OK item of a REINSPECTION whose validation is %s (NOK still applied)",
+    async (status) => {
+      expect(await applied(withValidation(status))).toEqual([{ checklistItemId: 13, status: "NOK" }]);
+    },
+  );
+
+  it.each(["AI_APPROVED", "HUMAN_APPROVED"])(
+    "applies an OK item of a REINSPECTION whose validation is %s",
+    async (status) => {
+      expect(await applied(withValidation(status))).toEqual([
+        { checklistItemId: 11, status: "OK" },
+        { checklistItemId: 13, status: "NOK" },
+      ]);
+    },
+  );
 
   it("keeps OK items for an INITIAL visit", async () => {
     const repo = makeRepo(finalizable("INITIAL"));
