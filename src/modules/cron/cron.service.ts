@@ -4,11 +4,17 @@ import { sendPushToUsers } from "../../shared/push/push-notification.js";
 import { AnalyticsRepository } from "../analytics/analytics.repository.js";
 import { PlatformAnalyticsRepository } from "../platform/analytics/platform-analytics.repository.js";
 import { SnapshotRepository } from "../analytics/snapshot.repository.js";
+import { RevisitValidationService } from "../revisit-validation/revisit-validation.service.js";
+import { RevisitValidationRepository } from "../revisit-validation/revisit-validation.repository.js";
 
 export class CronService {
   private readonly analyticsRepo = new AnalyticsRepository();
   private readonly platformRepo  = new PlatformAnalyticsRepository();
   private readonly snapshotRepo  = new SnapshotRepository();
+
+  async runRevisitValidationRetry(): Promise<{ processed: number }> {
+    return new RevisitValidationService(new RevisitValidationRepository()).retryPending();
+  }
 
   async runDailySnapshot(): Promise<{ processed: number; date: string }> {
     const yesterday = new Date();

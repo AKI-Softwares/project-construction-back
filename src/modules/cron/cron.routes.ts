@@ -8,4 +8,5 @@ export const cronRoutes: FastifyPluginAsyncZod = async (app) => {
 
   app.get("/metrics-snapshot", controller.runSnapshot.bind(controller));
   app.get("/sla-alerts", controller.runSlaAlerts.bind(controller));
+  app.get("/revisit-validation-retry", controller.runRevisitRetry.bind(controller));
 };

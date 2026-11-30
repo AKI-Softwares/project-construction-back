@@ -25,4 +25,9 @@ export class CronController {
     this.authorize(request);
     return reply.send(await this.service.runSlaAlerts());
   }
+
+  async runRevisitRetry(request: FastifyRequest, reply: FastifyReply) {
+    this.authorize(request);
+    return reply.send(await this.service.runRevisitValidationRetry());
+  }
 }
