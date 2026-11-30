@@ -4,6 +4,7 @@ import { logAudit } from "../../shared/audit/audit-log.js";
 import { sendPushToUsers } from "../../shared/push/push-notification.js";
 import { pickInspector } from "../../shared/visit/inspector-distribution.js";
 import { generateVisitReport, type VisitReportData } from "../../shared/pdf/visit-report.js";
+import { getRevisitValidationHook } from "../../shared/ai/revisit-validation-hook.js";
 import { prisma } from "../../shared/infra/database/prisma.js";
 import type { VisitRepository } from "./visit.repository.js";
 import type {
@@ -160,9 +161,12 @@ export class VisitService {
       );
     }
 
+    // In a reinspection the ChecklistItem becomes OK only when its validation is approved.
+    const isReinspection = visit.type === "REINSPECTION";
     const evaluatedItems = visit.items
       .filter(
-        (i): i is typeof i & { status: "OK" | "NOK" } => i.status !== null,
+        (i): i is typeof i & { status: "OK" | "NOK" } =>
+          i.status !== null && !(isReinspection && i.status === "OK"),
       )
       .map((i) => ({ checklistItemId: i.checklistItemId, status: i.status }));
 
@@ -183,7 +187,7 @@ export class VisitService {
     itemId: number,
     input: UpdateVisitItemInput,
     companyId: number,
-    userId: number,
+    _userId: number,
   ) {
     const visit = await this.repo.findById(visitId, companyId);
     if (!visit) throw new HttpError(404, "Vistoria não encontrada.");
@@ -196,11 +200,16 @@ export class VisitService {
     if (!item) throw new HttpError(404, "Item de vistoria não encontrado.");
 
     // VF-7/VF-14: revert always allowed — bypasses all room guards
+    const isRevisit = visit.type === "REINSPECTION" && visit.parentVisitId !== null;
+
     if (input.status === null) {
+      if (isRevisit) await getRevisitValidationHook().beforeRevert(itemId);
       if (item.nonConformity) {
         await this.cleanupNcPhotos(item.nonConformity.id); // VF-8
       }
-      return this.repo.revertVisitItem(itemId, item.nonConformity?.id ?? null);
+      const reverted = await this.repo.revertVisitItem(itemId, item.nonConformity?.id ?? null);
+      if (isRevisit) await getRevisitValidationHook().afterRevert(itemId);
+      return reverted;
     }
 
     const targetRoomId =
@@ -239,6 +248,12 @@ export class VisitService {
       );
     }
 
+    if (isRevisit) {
+      const hook = getRevisitValidationHook();
+      if (input.status === "OK") await hook.beforeMarkOk(itemId);
+      else await hook.beforeRevert(itemId);
+    }
+
     // VF-8: cleanup Cloudinary when transitioning NOK → OK (NC cascade-deleted in repo)
     if (item.status === "NOK" && input.status !== "NOK" && item.nonConformity) {
       await this.cleanupNcPhotos(item.nonConformity.id);
@@ -251,10 +266,17 @@ export class VisitService {
       item.nonConformity?.id ?? null,
     );
 
-    if (visit.type === "REINSPECTION" && visit.parentVisitId !== null && input.status === "OK") {
-      const ncId = await this.repo.resolveParentNc(visit.parentVisitId, item.checklistItemId, userId);
-      if (ncId !== null) {
-        void logAudit({ companyId, userId, entityType: "NonConformity", entityId: ncId, action: "NC_RESOLVED", after: { resolvedViaReinspection: visitId } });
+    if (isRevisit && visit.parentVisitId !== null) {
+      const hook = getRevisitValidationHook();
+      if (input.status === "OK") {
+        await hook.afterMarkOk({
+          visitItemId: itemId,
+          checklistItemId: item.checklistItemId,
+          parentVisitId: visit.parentVisitId,
+          companyId,
+        });
+      } else {
+        await hook.afterRevert(itemId);
       }
     }
 
