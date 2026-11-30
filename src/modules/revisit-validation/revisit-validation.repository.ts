@@ -34,6 +34,8 @@ const LIST_SELECT = {
   },
 } as const;
 
+class StaleValidationError extends Error {}
+
 export class RevisitValidationRepository {
   async findItem(visitItemId: number, companyId: number) {
     return prisma.visitItem.findFirst({
@@ -151,20 +153,23 @@ export class RevisitValidationRepository {
     return v.attempts;
   }
 
-  async setNeedsHuman(id: number, aiResult?: RevisitAnalysis) {
-    await prisma.revisitValidation.update({
-      where: { id },
+  /** Conditional write: only flips a row that is still in expectedStatus. Returns false when stale. */
+  async setNeedsHuman(id: number, expectedStatus: "PENDING_AI", aiResult?: RevisitAnalysis): Promise<boolean> {
+    const r = await prisma.revisitValidation.updateMany({
+      where: { id, status: expectedStatus },
       data: {
         status: "NEEDS_HUMAN",
         analyzedAt: new Date(),
         ...(aiResult !== undefined && { aiResult }),
       },
     });
+    return r.count > 0;
   }
 
   /**
    * Approval transaction shared by AI and human approval: marks the validation,
    * resolves the NC, sets the ChecklistItem to OK and finalizes the checklist when everything is OK.
+   * The validation write is conditional on expectedStatus; returns false (and rolls back) when stale.
    */
   async applyApproval(params: {
     validationId: number;
@@ -172,43 +177,51 @@ export class RevisitValidationRepository {
     checklistItemId: number;
     checklistId: number;
     status: "AI_APPROVED" | "HUMAN_APPROVED";
+    expectedStatus: "PENDING_AI" | "NEEDS_HUMAN";
     aiResult?: RevisitAnalysis;
     reviewerId: number | null;
-  }) {
+  }): Promise<boolean> {
     const now = new Date();
-    return prisma.$transaction(async (tx) => {
-      await tx.revisitValidation.update({
-        where: { id: params.validationId },
-        data: {
-          status: params.status,
-          analyzedAt: now,
-          ...(params.aiResult !== undefined && { aiResult: params.aiResult }),
-          ...(params.reviewerId !== null && { reviewedById: params.reviewerId, reviewedAt: now }),
-        },
-      });
-      await tx.nonConformity.update({
-        where: { id: params.nonConformityId },
-        data: { resolvedAt: now, resolvedById: params.reviewerId },
-      });
-      await tx.checklistItem.update({
-        where: { id: params.checklistItemId },
-        data: { status: "OK" },
-      });
-      const notOk = await tx.checklistItem.count({
-        where: { checklistId: params.checklistId, status: { not: "OK" } },
-      });
-      if (notOk === 0) {
-        await tx.checklist.update({
-          where: { id: params.checklistId },
-          data: { status: "FINALIZED", finalizedById: params.reviewerId, finalizedAt: now },
+    try {
+      await prisma.$transaction(async (tx) => {
+        const updated = await tx.revisitValidation.updateMany({
+          where: { id: params.validationId, status: params.expectedStatus },
+          data: {
+            status: params.status,
+            analyzedAt: now,
+            ...(params.aiResult !== undefined && { aiResult: params.aiResult }),
+            ...(params.reviewerId !== null && { reviewedById: params.reviewerId, reviewedAt: now }),
+          },
         });
-      }
-    });
+        if (updated.count === 0) throw new StaleValidationError();
+        await tx.nonConformity.update({
+          where: { id: params.nonConformityId },
+          data: { resolvedAt: now, resolvedById: params.reviewerId },
+        });
+        await tx.checklistItem.update({
+          where: { id: params.checklistItemId },
+          data: { status: "OK" },
+        });
+        const notOk = await tx.checklistItem.count({
+          where: { checklistId: params.checklistId, status: { not: "OK" } },
+        });
+        if (notOk === 0) {
+          await tx.checklist.update({
+            where: { id: params.checklistId },
+            data: { status: "FINALIZED", finalizedById: params.reviewerId, finalizedAt: now },
+          });
+        }
+      });
+      return true;
+    } catch (err) {
+      if (err instanceof StaleValidationError) return false;
+      throw err;
+    }
   }
 
-  async markRejected(id: number, reviewerId: number, note?: string) {
-    await prisma.revisitValidation.update({
-      where: { id },
+  async markRejected(id: number, reviewerId: number, note?: string): Promise<boolean> {
+    const r = await prisma.revisitValidation.updateMany({
+      where: { id, status: "NEEDS_HUMAN" },
       data: {
         status: "HUMAN_REJECTED",
         reviewedById: reviewerId,
@@ -216,6 +229,7 @@ export class RevisitValidationRepository {
         reviewNote: note ?? null,
       },
     });
+    return r.count > 0;
   }
 
   async findStalePending(olderThan: Date, limit: number) {

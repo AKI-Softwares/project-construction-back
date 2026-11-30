@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("../../../shared/config/env.js", () => ({
-  env: { AI_VALIDATION_CONFIDENCE: 0.8, IMAGE_ANALIZER: "k", AI_VALIDATION_MODEL: "m" },
+  env: { CLOUDINARY_CLOUD_NAME: "demo", AI_VALIDATION_CONFIDENCE: 0.8, IMAGE_ANALIZER: "k", AI_VALIDATION_MODEL: "m" },
 }));
 vi.mock("../../../shared/infra/background.js", () => ({
   runInBackground: vi.fn((p: Promise<unknown>) => void p.catch(() => {})),
@@ -15,6 +15,9 @@ vi.mock("../../../shared/storage/cloudinary.js", () => ({
 }));
 
 import { RevisitValidationService, MAX_ATTEMPTS } from "../../../modules/revisit-validation/revisit-validation.service.js";
+import { logAudit } from "../../../shared/audit/audit-log.js";
+import { sendPushToUsers } from "../../../shared/push/push-notification.js";
+import { deleteCloudinaryPhoto } from "../../../shared/storage/cloudinary.js";
 import { HttpError } from "../../../shared/errors/http-error.js";
 import type { RevisitValidationRepository } from "../../../modules/revisit-validation/revisit-validation.repository.js";
 import type { ImageAnalyzer } from "../../../shared/ai/image-analyzer.js";
@@ -43,8 +46,8 @@ const pending = {
 function makeRepo(o: Partial<Record<keyof RevisitValidationRepository, unknown>> = {}) {
   return {
     findForAnalysis: vi.fn().mockResolvedValue(pending),
-    applyApproval: vi.fn().mockResolvedValue(undefined),
-    setNeedsHuman: vi.fn().mockResolvedValue(undefined),
+    applyApproval: vi.fn().mockResolvedValue(true),
+    setNeedsHuman: vi.fn().mockResolvedValue(true),
     incrementAttempts: vi.fn().mockResolvedValue(1),
     countPhotos: vi.fn().mockResolvedValue(1),
     getStatus: vi.fn().mockResolvedValue(null),
@@ -53,7 +56,11 @@ function makeRepo(o: Partial<Record<keyof RevisitValidationRepository, unknown>>
     deleteByItem: vi.fn(),
     findStalePending: vi.fn().mockResolvedValue([]),
     findByIdForReview: vi.fn(),
-    markRejected: vi.fn(),
+    markRejected: vi.fn().mockResolvedValue(true),
+    findItem: vi.fn(),
+    findPhoto: vi.fn(),
+    addPhoto: vi.fn(),
+    deletePhoto: vi.fn(),
     ...o,
   } as unknown as RevisitValidationRepository;
 }
@@ -65,7 +72,7 @@ describe("analyze", () => {
     const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockResolvedValue(analysis)), 0.8);
     await svc.analyze(7);
     expect(repo.applyApproval).toHaveBeenCalledWith(
-      expect.objectContaining({ validationId: 7, nonConformityId: 50, checklistItemId: 11, checklistId: 12, status: "AI_APPROVED", reviewerId: null }),
+      expect.objectContaining({ validationId: 7, nonConformityId: 50, checklistItemId: 11, checklistId: 12, status: "AI_APPROVED", expectedStatus: "PENDING_AI", reviewerId: null }),
     );
     expect(repo.setNeedsHuman).not.toHaveBeenCalled();
   });
@@ -74,7 +81,7 @@ describe("analyze", () => {
     const repo = makeRepo();
     const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockResolvedValue({ ...analysis, resolved: false })), 0.8);
     await svc.analyze(7);
-    expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, expect.objectContaining({ resolved: false }));
+    expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, "PENDING_AI", expect.objectContaining({ resolved: false }));
     expect(repo.applyApproval).not.toHaveBeenCalled();
   });
 
@@ -99,7 +106,7 @@ describe("analyze", () => {
     const repo = makeRepo({ incrementAttempts: vi.fn().mockResolvedValue(MAX_ATTEMPTS) });
     const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockRejectedValue(new Error("boom"))), 0.8);
     await svc.analyze(7);
-    expect(repo.setNeedsHuman).toHaveBeenCalledWith(7);
+    expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, "PENDING_AI");
   });
 
   it("does nothing when the validation is not PENDING_AI", async () => {
@@ -164,7 +171,7 @@ describe("admin review", () => {
     const repo = makeRepo({ findByIdForReview: vi.fn().mockResolvedValue(review("NEEDS_HUMAN")) });
     await new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8).approve(7, 1, 99);
     expect(repo.applyApproval).toHaveBeenCalledWith(
-      expect.objectContaining({ status: "HUMAN_APPROVED", reviewerId: 99, nonConformityId: 50 }),
+      expect.objectContaining({ status: "HUMAN_APPROVED", expectedStatus: "NEEDS_HUMAN", reviewerId: 99, nonConformityId: 50 }),
     );
   });
 
@@ -196,5 +203,132 @@ describe("retryPending", () => {
     const r = await svc.retryPending();
     expect(r.processed).toBe(2);
     expect(repo.findForAnalysis).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("analyze stale writes", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("silently ignores a stale AI approval (no audit, no throw)", async () => {
+    const repo = makeRepo({ applyApproval: vi.fn().mockResolvedValue(false) });
+    const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockResolvedValue(analysis)), 0.8);
+    await expect(svc.analyze(7)).resolves.toBeUndefined();
+    expect(logAudit).not.toHaveBeenCalled();
+    expect(repo.incrementAttempts).not.toHaveBeenCalled();
+  });
+
+  it("writes the AI audit entry with actor AI on success", async () => {
+    const repo = makeRepo();
+    await new RevisitValidationService(repo, analyzerOf(vi.fn().mockResolvedValue(analysis)), 0.8).analyze(7);
+    expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "NC_RESOLVED_BY_AI", after: expect.objectContaining({ actor: "AI" }) }));
+  });
+
+  it("tolerates a stale NEEDS_HUMAN write", async () => {
+    const repo = makeRepo({ setNeedsHuman: vi.fn().mockResolvedValue(false) });
+    const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockResolvedValue({ ...analysis, resolved: false })), 0.8);
+    await expect(svc.analyze(7)).resolves.toBeUndefined();
+  });
+});
+
+describe("human review stale writes", () => {
+  beforeEach(() => vi.clearAllMocks());
+  const review = {
+    id: 7, status: "NEEDS_HUMAN", nonConformityId: 50,
+    visitItem: { visit: { inspectorId: 3 }, checklistItem: { id: 11, checklistId: 12 } },
+  };
+
+  it("approve throws 409 and skips audit/push when the write is stale", async () => {
+    const repo = makeRepo({ findByIdForReview: vi.fn().mockResolvedValue(review), applyApproval: vi.fn().mockResolvedValue(false) });
+    await expect(new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8).approve(7, 1, 99)).rejects.toMatchObject({ statusCode: 409 });
+    expect(logAudit).not.toHaveBeenCalled();
+    expect(sendPushToUsers).not.toHaveBeenCalled();
+  });
+
+  it("reject throws 409 and skips audit/push when the write is stale", async () => {
+    const repo = makeRepo({ findByIdForReview: vi.fn().mockResolvedValue(review), markRejected: vi.fn().mockResolvedValue(false) });
+    await expect(new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8).reject(7, 1, 99)).rejects.toMatchObject({ statusCode: 409 });
+    expect(logAudit).not.toHaveBeenCalled();
+    expect(sendPushToUsers).not.toHaveBeenCalled();
+  });
+});
+
+describe("afterMarkOk without parent NC", () => {
+  it("does not upsert when the parent NC is missing", async () => {
+    const repo = makeRepo({ findParentNc: vi.fn().mockResolvedValue(null) });
+    await new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8).afterMarkOk({ visitItemId: 9, checklistItemId: 11, parentVisitId: 4, companyId: 1 });
+    expect(repo.upsertPending).not.toHaveBeenCalled();
+  });
+});
+
+describe("revisit photos", () => {
+  const okItem = { id: 9, visit: { status: "IN_PROGRESS", type: "REINSPECTION" }, revisitValidation: null };
+  const PUBLIC_ID = "home/checkobra/abc";
+  const GOOD_URL = "https://res.cloudinary.com/demo/image/upload/v1/home/checkobra/abc.jpg";
+  const svcWith = (o: Record<string, unknown> = {}) => {
+    const repo = makeRepo({ findItem: vi.fn().mockResolvedValue(okItem), countPhotos: vi.fn().mockResolvedValue(0), addPhoto: vi.fn().mockResolvedValue({ id: 1 }), ...o });
+    return { repo, svc: new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8) };
+  };
+  beforeEach(() => vi.clearAllMocks());
+
+  const guards: Array<[string, Record<string, unknown>, number]> = [
+    ["404 unknown item", { findItem: vi.fn().mockResolvedValue(null) }, 404],
+    ["400 non-reinspection", { findItem: vi.fn().mockResolvedValue({ ...okItem, visit: { status: "IN_PROGRESS", type: "INSPECTION" } }) }, 400],
+    ["403 finalized visit", { findItem: vi.fn().mockResolvedValue({ ...okItem, visit: { status: "FINALIZED", type: "REINSPECTION" } }) }, 403],
+    ["409 approved validation", { findItem: vi.fn().mockResolvedValue({ ...okItem, revisitValidation: { status: "AI_APPROVED" } }) }, 409],
+  ];
+  for (const [name, o, code] of guards) {
+    it(`getUploadParams ${name}`, async () => {
+      await expect(svcWith(o).svc.getUploadParams(9, 1)).rejects.toMatchObject({ statusCode: code });
+    });
+    it(`confirmPhoto ${name}`, async () => {
+      await expect(svcWith(o).svc.confirmPhoto(9, GOOD_URL, PUBLIC_ID, 1)).rejects.toMatchObject({ statusCode: code });
+    });
+    it(`deletePhoto ${name}`, async () => {
+      await expect(svcWith(o).svc.deletePhoto(9, 1, 1)).rejects.toMatchObject({ statusCode: code });
+    });
+  }
+
+  it("getUploadParams returns params on the happy path", async () => {
+    await expect(svcWith().svc.getUploadParams(9, 1)).resolves.toEqual({ signature: "s" });
+  });
+
+  it("getUploadParams and confirmPhoto throw 422 at 5 photos", async () => {
+    const { svc } = svcWith({ countPhotos: vi.fn().mockResolvedValue(5) });
+    await expect(svc.getUploadParams(9, 1)).rejects.toMatchObject({ statusCode: 422 });
+    await expect(svc.confirmPhoto(9, GOOD_URL, PUBLIC_ID, 1)).rejects.toMatchObject({ statusCode: 422 });
+  });
+
+  it("confirmPhoto rejects a bad publicId prefix", async () => {
+    await expect(svcWith().svc.confirmPhoto(9, GOOD_URL, "other/abc", 1)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it.each([
+    ["http", "http://res.cloudinary.com/demo/image/upload/v1/home/checkobra/abc.jpg"],
+    ["wrong host", "https://evil.example.com/demo/image/upload/v1/home/checkobra/abc.jpg"],
+    ["wrong cloud name", "https://res.cloudinary.com/other/image/upload/v1/home/checkobra/abc.jpg"],
+    ["publicId not in path", "https://res.cloudinary.com/demo/image/upload/v1/home/checkobra/zzz.jpg"],
+    ["not a url", "nope"],
+  ])("confirmPhoto rejects bad URL (%s)", async (_n, url) => {
+    const { repo, svc } = svcWith();
+    await expect(svc.confirmPhoto(9, url, PUBLIC_ID, 1)).rejects.toMatchObject({ statusCode: 400, message: "Invalid photo URL." });
+    expect(repo.addPhoto).not.toHaveBeenCalled();
+  });
+
+  it("confirmPhoto saves on the happy path", async () => {
+    const { repo, svc } = svcWith();
+    await svc.confirmPhoto(9, GOOD_URL, PUBLIC_ID, 1);
+    expect(repo.addPhoto).toHaveBeenCalledWith(9, GOOD_URL, PUBLIC_ID, 1);
+  });
+
+  it("deletePhoto removes from Cloudinary and DB", async () => {
+    const { repo, svc } = svcWith({ findPhoto: vi.fn().mockResolvedValue({ id: 5, publicId: PUBLIC_ID }) });
+    await svc.deletePhoto(9, 5, 1);
+    expect(deleteCloudinaryPhoto).toHaveBeenCalledWith(PUBLIC_ID);
+    expect(repo.deletePhoto).toHaveBeenCalledWith(5);
+  });
+
+  it("deletePhoto throws 404 for an unknown photo", async () => {
+    const { svc } = svcWith({ findPhoto: vi.fn().mockResolvedValue(null) });
+    await expect(svc.deletePhoto(9, 5, 1)).rejects.toMatchObject({ statusCode: 404 });
   });
 });

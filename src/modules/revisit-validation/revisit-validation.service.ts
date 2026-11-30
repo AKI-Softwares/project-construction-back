@@ -22,6 +22,7 @@ export const MAX_ATTEMPTS = 3;
 export const MAX_REVISIT_PHOTOS = 5;
 export const STALE_PENDING_MINUTES = 5;
 const RETRY_BATCH = 20;
+const STALE_REVIEW_MESSAGE = "Validation is no longer awaiting human review.";
 
 export class RevisitValidationService implements RevisitValidationHook {
   constructor(
@@ -78,30 +79,32 @@ export class RevisitValidationService implements RevisitValidationHook {
       });
 
       if (decideValidation(result, this.threshold) === "AI_APPROVED") {
-        await this.repo.applyApproval({
+        const applied = await this.repo.applyApproval({
           validationId: v.id,
           nonConformityId: v.nonConformityId,
           checklistItemId: v.visitItem.checklistItem.id,
           checklistId: v.visitItem.checklistItem.checklistId,
           status: "AI_APPROVED",
+          expectedStatus: "PENDING_AI",
           aiResult: result,
           reviewerId: null,
         });
+        if (!applied) return; // stale run: row changed meanwhile
         void logAudit({
           companyId: v.companyId,
           userId: v.visitItem.visit.inspectorId ?? 0,
           entityType: "NonConformity",
           entityId: v.nonConformityId,
           action: "NC_RESOLVED_BY_AI",
-          after: { validationId: v.id, confidence: result.confidence },
+          after: { validationId: v.id, confidence: result.confidence, actor: "AI" },
         });
       } else {
-        await this.repo.setNeedsHuman(v.id, result);
+        await this.repo.setNeedsHuman(v.id, "PENDING_AI", result);
       }
     } catch (err) {
       console.error(`[revisit-validation] analysis failed for ${v.id}:`, err);
       const attempts = await this.repo.incrementAttempts(v.id);
-      if (attempts >= MAX_ATTEMPTS) await this.repo.setNeedsHuman(v.id);
+      if (attempts >= MAX_ATTEMPTS) await this.repo.setNeedsHuman(v.id, "PENDING_AI");
     }
   }
 
@@ -129,14 +132,16 @@ export class RevisitValidationService implements RevisitValidationHook {
 
   async approve(id: number, companyId: number, reviewerId: number) {
     const v = await this.loadForReview(id, companyId);
-    await this.repo.applyApproval({
+    const applied = await this.repo.applyApproval({
       validationId: v.id,
       nonConformityId: v.nonConformityId,
       checklistItemId: v.visitItem.checklistItem.id,
       checklistId: v.visitItem.checklistItem.checklistId,
       status: "HUMAN_APPROVED",
+      expectedStatus: "NEEDS_HUMAN",
       reviewerId,
     });
+    if (!applied) throw new HttpError(409, STALE_REVIEW_MESSAGE);
     void logAudit({ companyId, userId: reviewerId, entityType: "NonConformity", entityId: v.nonConformityId, action: "NC_RESOLVED", after: { validationId: v.id, reviewerId } });
     if (v.visitItem.visit.inspectorId) {
       void sendPushToUsers([v.visitItem.visit.inspectorId], { title: "NC resolvida", body: "O gestor aprovou a correção de uma não conformidade.", data: { validationId: v.id } });
@@ -145,7 +150,8 @@ export class RevisitValidationService implements RevisitValidationHook {
 
   async reject(id: number, companyId: number, reviewerId: number, note?: string) {
     const v = await this.loadForReview(id, companyId);
-    await this.repo.markRejected(v.id, reviewerId, note);
+    const rejected = await this.repo.markRejected(v.id, reviewerId, note);
+    if (!rejected) throw new HttpError(409, STALE_REVIEW_MESSAGE);
     void logAudit({ companyId, userId: reviewerId, entityType: "RevisitValidation", entityId: v.id, action: "REJECTED", after: { note: note ?? null } });
     if (v.visitItem.visit.inspectorId) {
       void sendPushToUsers([v.visitItem.visit.inspectorId], { title: "Correção reprovada", body: "O gestor reprovou a correção de uma não conformidade.", data: { validationId: v.id } });
@@ -177,10 +183,35 @@ export class RevisitValidationService implements RevisitValidationHook {
     return generateUploadParams();
   }
 
+  /** SSRF guard: the analyzer later fetches stored URLs server-side, so only our Cloudinary assets are allowed. */
+  private assertCloudinaryUrl(url: string, publicId: string): void {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new HttpError(400, "Invalid photo URL.");
+    }
+    let path: string;
+    try {
+      path = decodeURIComponent(parsed.pathname);
+    } catch {
+      throw new HttpError(400, "Invalid photo URL.");
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.hostname !== "res.cloudinary.com" ||
+      !parsed.pathname.startsWith("/" + env.CLOUDINARY_CLOUD_NAME + "/") ||
+      !path.includes(publicId)
+    ) {
+      throw new HttpError(400, "Invalid photo URL.");
+    }
+  }
+
   async confirmPhoto(visitItemId: number, url: string, publicId: string, companyId: number) {
     if (!publicId.startsWith(CLOUDINARY_PHOTO_FOLDER + "/")) {
       throw new HttpError(400, "Invalid publicId.");
     }
+    this.assertCloudinaryUrl(url, publicId);
     await this.loadEditableItem(visitItemId, companyId);
     if ((await this.repo.countPhotos(visitItemId)) >= MAX_REVISIT_PHOTOS) {
       throw new HttpError(422, `Maximum of ${MAX_REVISIT_PHOTOS} photos per item.`);
