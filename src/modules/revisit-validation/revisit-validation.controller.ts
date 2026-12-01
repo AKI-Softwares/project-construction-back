@@ -21,6 +21,11 @@ export class RevisitValidationController {
     return reply.status(204).send();
   }
 
+  async reopen(request: FastifyRequest<{ Params: { id: number }; Body: RejectBody | null | undefined }>, reply: FastifyReply) {
+    await this.service.reopen(request.params.id, getTenantId(request), Number(request.user.sub), request.body?.note);
+    return reply.status(204).send();
+  }
+
   async uploadParams(request: FastifyRequest<{ Params: { itemId: number } }>, reply: FastifyReply) {
     return reply.send(await this.service.getUploadParams(request.params.itemId, getTenantId(request)));
   }

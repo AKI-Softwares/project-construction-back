@@ -25,6 +25,7 @@ export const revisitValidationRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get("/", { schema: { querystring: listQuerySchema }, preHandler: [app.authenticate, requireCompanyAdmin] }, controller.list.bind(controller));
   app.patch("/:id/approve", { schema: { params: validationParamsSchema }, preHandler: [app.authenticate, requireCompanyAdmin] }, controller.approve.bind(controller));
   app.patch("/:id/reject", { schema: { params: validationParamsSchema, body: rejectBodySchema.nullish() }, preHandler: [app.authenticate, requireCompanyAdmin] }, controller.reject.bind(controller));
+  app.patch("/:id/reopen", { schema: { params: validationParamsSchema, body: rejectBodySchema.nullish() }, preHandler: [app.authenticate, requireCompanyAdmin] }, controller.reopen.bind(controller));
 
   app.get("/items/:itemId/photos/upload-params", { schema: { params: itemParamsSchema }, preHandler: [app.authenticate, checkPermission("photos:create")] }, controller.uploadParams.bind(controller));
   app.post("/items/:itemId/photos/confirm", { schema: { params: itemParamsSchema, body: confirmPhotoSchema }, preHandler: [app.authenticate, checkPermission("photos:create")] }, controller.confirmPhoto.bind(controller));

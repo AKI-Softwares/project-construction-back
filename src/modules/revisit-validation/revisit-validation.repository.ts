@@ -236,6 +236,51 @@ export class RevisitValidationRepository {
     return r.count > 0;
   }
 
+  /**
+   * Undoes an approval (AI or human): the NC is open again, the parent checklist item goes back to NOK and the
+   * checklist leaves FINALIZED. The validation is kept as HUMAN_REJECTED with the reviewer and a note, so there is
+   * no enum/migration change and the history stays auditable. Returns false if the row is no longer approved.
+   */
+  async reopenApproval(params: {
+    validationId: number;
+    nonConformityId: number;
+    checklistItemId: number;
+    checklistId: number;
+    reviewerId: number;
+    note: string;
+  }): Promise<boolean> {
+    try {
+      await prisma.$transaction(async (tx) => {
+        const updated = await tx.revisitValidation.updateMany({
+          where: { id: params.validationId, status: { in: ["AI_APPROVED", "HUMAN_APPROVED"] } },
+          data: {
+            status: "HUMAN_REJECTED",
+            reviewedById: params.reviewerId,
+            reviewedAt: new Date(),
+            reviewNote: params.note,
+          },
+        });
+        if (updated.count === 0) throw new StaleValidationError();
+        await tx.nonConformity.update({
+          where: { id: params.nonConformityId },
+          data: { resolvedAt: null, resolvedById: null },
+        });
+        await tx.checklistItem.update({
+          where: { id: params.checklistItemId },
+          data: { status: "NOK" },
+        });
+        await tx.checklist.updateMany({
+          where: { id: params.checklistId, status: "FINALIZED" },
+          data: { status: "PENDING", finalizedById: null, finalizedAt: null },
+        });
+      });
+      return true;
+    } catch (err) {
+      if (err instanceof StaleValidationError) return false;
+      throw err;
+    }
+  }
+
   async findStalePending(olderThan: Date, limit: number, companyId?: number) {
     return prisma.revisitValidation.findMany({
       where: {

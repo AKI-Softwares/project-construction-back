@@ -17,6 +17,11 @@ describe("revisit-validation unauthenticated surface", () => {
     expect(res.statusCode).toBe(401);
   });
 
+  it("PATCH /revisit-validations/:id/reopen returns 401 without a token", async () => {
+    const res = await app.inject({ method: "PATCH", url: "/revisit-validations/1/reopen" });
+    expect(res.statusCode).toBe(401);
+  });
+
   it("GET /cron/revisit-validation-retry returns 401 without the secret", async () => {
     const res = await app.inject({ method: "GET", url: "/cron/revisit-validation-retry" });
     expect(res.statusCode).toBe(401);
@@ -37,6 +42,17 @@ describe("revisit-validation non-admin guard and optional reject body", () => {
   it("PATCH reject with no body is not rejected by validation (403 guard, not 400)", async () => {
     const res = await app.inject({ method: "PATCH", url: "/revisit-validations/1/reject", headers: auth() });
     expect(res.statusCode).toBe(403);
+  });
+
+  it("PATCH reopen returns 403 for a non-admin, with or without a body", async () => {
+    const noBody = await app.inject({ method: "PATCH", url: "/revisit-validations/1/reopen", headers: auth() });
+    expect(noBody.statusCode).toBe(403);
+    for (const payload of [{}, { note: "x" }]) {
+      const res = await app.inject({
+        method: "PATCH", url: "/revisit-validations/1/reopen", headers: auth(), payload,
+      });
+      expect(res.statusCode).toBe(403);
+    }
   });
 
   it("PATCH reject with {} and with a note passes validation", async () => {

@@ -222,6 +222,25 @@ export class RevisitValidationService implements RevisitValidationHook {
     }
   }
 
+  /** Reopens an approved validation (by the AI or a human): the NC becomes open again. */
+  async reopen(id: number, companyId: number, reviewerId: number, note?: string) {
+    const v = await this.repo.findByIdForReview(id, companyId);
+    if (!v) throw new HttpError(404, "Validation not found.");
+    if (v.status !== "AI_APPROVED" && v.status !== "HUMAN_APPROVED") {
+      throw new HttpError(409, "Only approved validations can be reopened.");
+    }
+    const reopened = await this.repo.reopenApproval({
+      validationId: v.id,
+      nonConformityId: v.nonConformityId,
+      checklistItemId: v.visitItem.checklistItem.id,
+      checklistId: v.visitItem.checklistItem.checklistId,
+      reviewerId,
+      note: note ? `Aprovação revertida: ${note}` : "Aprovação revertida pelo gestor.",
+    });
+    if (!reopened) throw new HttpError(409, "Validation is no longer approved.");
+    void logAudit({ companyId, userId: reviewerId, entityType: "NonConformity", entityId: v.nonConformityId, action: "NC_REOPENED", after: { validationId: v.id, previousStatus: v.status, reviewerId, note: note ?? null } });
+  }
+
   // ---- revisit photos (inspector) ----
 
   private async loadEditableItem(visitItemId: number, companyId: number) {
