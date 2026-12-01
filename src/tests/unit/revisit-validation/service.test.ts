@@ -21,6 +21,8 @@ vi.mock("../../../shared/storage/cloudinary.js", () => ({
 }));
 
 import { RevisitValidationService, MAX_ATTEMPTS } from "../../../modules/revisit-validation/revisit-validation.service.js";
+import { runInBackground } from "../../../shared/infra/background.js";
+import { ImageAnalyzerError } from "../../../shared/ai/image-analyzer.js";
 import { logAudit } from "../../../shared/audit/audit-log.js";
 import { sendPushToUsers } from "../../../shared/push/push-notification.js";
 import { deleteCloudinaryPhoto } from "../../../shared/storage/cloudinary.js";
@@ -56,6 +58,7 @@ function makeRepo(o: Partial<Record<keyof RevisitValidationRepository, unknown>>
     setNeedsHuman: vi.fn().mockResolvedValue(true),
     incrementAttempts: vi.fn().mockResolvedValue(1),
     countPhotos: vi.fn().mockResolvedValue(1),
+    list: vi.fn().mockResolvedValue([]),
     getStatus: vi.fn().mockResolvedValue(null),
     findParentNc: vi.fn().mockResolvedValue({ id: 50, resolvedAt: null }),
     upsertPending: vi.fn().mockResolvedValue({ id: 7 }),
@@ -73,6 +76,8 @@ function makeRepo(o: Partial<Record<keyof RevisitValidationRepository, unknown>>
 const analyzerOf = (fn: ImageAnalyzer["analyzeRevisit"]): ImageAnalyzer => ({ analyzeRevisit: fn });
 
 describe("analyze", () => {
+  beforeEach(() => vi.clearAllMocks());
+
   it("auto-approves and applies the approval transaction", async () => {
     const repo = makeRepo();
     const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockResolvedValue(analysis)), 0.8);
@@ -99,20 +104,63 @@ describe("analyze", () => {
     expect(repo.applyApproval).not.toHaveBeenCalled();
   });
 
-  it("counts a failed attempt and keeps PENDING_AI while under the limit", async () => {
+  it("retries in-process and approves on the 2nd attempt", async () => {
     const repo = makeRepo({ incrementAttempts: vi.fn().mockResolvedValue(1) });
-    const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockRejectedValue(new Error("boom"))), 0.8);
-    await svc.analyze(7);
-    expect(repo.incrementAttempts).toHaveBeenCalledWith(7);
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    const fn = vi.fn().mockRejectedValueOnce(new ImageAnalyzerError("503", true, 503)).mockResolvedValueOnce(analysis);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await new RevisitValidationService(repo, analyzerOf(fn), 0.8, { sleep }).analyze(7);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(repo.incrementAttempts).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledWith(2000);
+    expect(repo.applyApproval).toHaveBeenCalledTimes(1);
     expect(repo.setNeedsHuman).not.toHaveBeenCalled();
+  });
+
+  it("falls back to NEEDS_HUMAN after all attempts fail, waiting 2000 then 5000", async () => {
+    const incrementAttempts = vi.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2).mockResolvedValueOnce(MAX_ATTEMPTS);
+    const repo = makeRepo({ incrementAttempts });
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    const fn = vi.fn().mockRejectedValue(new Error("boom"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await new RevisitValidationService(repo, analyzerOf(fn), 0.8, { sleep }).analyze(7);
+    expect(fn).toHaveBeenCalledTimes(3);
+    expect(sleep.mock.calls.map((c) => c[0])).toEqual([2000, 5000]);
+    expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, "PENDING_AI");
     expect(repo.applyApproval).not.toHaveBeenCalled();
   });
 
-  it("falls back to NEEDS_HUMAN when attempts reach the limit", async () => {
-    const repo = makeRepo({ incrementAttempts: vi.fn().mockResolvedValue(MAX_ATTEMPTS) });
-    const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockRejectedValue(new Error("boom"))), 0.8);
-    await svc.analyze(7);
+  it("goes immediately to NEEDS_HUMAN on a non-retryable error", async () => {
+    const repo = makeRepo({ incrementAttempts: vi.fn().mockResolvedValue(1) });
+    const sleep = vi.fn();
+    const fn = vi.fn().mockRejectedValue(new ImageAnalyzerError("401", false, 401));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await new RevisitValidationService(repo, analyzerOf(fn), 0.8, { sleep }).analyze(7);
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
     expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, "PENDING_AI");
+  });
+
+  it("only tries once more when attempts is already at 2", async () => {
+    const repo = makeRepo({
+      findForAnalysis: vi.fn().mockResolvedValue({ ...pending, attempts: 2 }),
+      incrementAttempts: vi.fn().mockResolvedValue(3),
+    });
+    const sleep = vi.fn();
+    const fn = vi.fn().mockRejectedValue(new Error("boom"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await new RevisitValidationService(repo, analyzerOf(fn), 0.8, { sleep }).analyze(7);
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(repo.setNeedsHuman).toHaveBeenCalledWith(7, "PENDING_AI");
+  });
+
+  it("tolerates a stale NEEDS_HUMAN write after failures (no audit, no throw)", async () => {
+    const repo = makeRepo({ incrementAttempts: vi.fn().mockResolvedValue(3), setNeedsHuman: vi.fn().mockResolvedValue(false) });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const svc = new RevisitValidationService(repo, analyzerOf(vi.fn().mockRejectedValue(new Error("x"))), 0.8, { sleep: vi.fn() });
+    await expect(svc.analyze(7)).resolves.toBeUndefined();
+    expect(logAudit).not.toHaveBeenCalled();
   });
 
   it("filters non-Cloudinary URLs out before calling the analyzer", async () => {
@@ -259,6 +307,36 @@ describe("retryPending", () => {
     expect(r.processed).toBe(2);
     expect(findForAnalysis).toHaveBeenCalledTimes(2);
     expect(repo.applyApproval).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("list", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("returns the list and schedules background analysis for stale pending rows of the company", async () => {
+    const rows = [{ id: 1 }];
+    const repo = makeRepo({
+      list: vi.fn().mockResolvedValue(rows),
+      findStalePending: vi.fn().mockResolvedValue([{ id: 7 }, { id: 8 }]),
+      findForAnalysis: vi.fn().mockReturnValue(new Promise(() => {})), // never resolves: list must not await it
+    });
+    const svc = new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8);
+    await expect(svc.list(1, "PENDING_AI")).resolves.toBe(rows);
+    expect(repo.findStalePending).toHaveBeenCalledWith(expect.any(Date), 5, 1);
+    expect(runInBackground).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(runInBackground).mock.calls.every((c) => c[0] instanceof Promise)).toBe(true);
+  });
+
+  it("schedules nothing when no stale rows exist", async () => {
+    const repo = makeRepo({ list: vi.fn().mockResolvedValue([]) });
+    await new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8).list(1);
+    expect(runInBackground).not.toHaveBeenCalled();
+  });
+
+  it("still returns the list when the stale lookup fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const repo = makeRepo({ list: vi.fn().mockResolvedValue([{ id: 1 }]), findStalePending: vi.fn().mockRejectedValue(new Error("db")) });
+    await expect(new RevisitValidationService(repo, analyzerOf(vi.fn()), 0.8).list(1)).resolves.toEqual([{ id: 1 }]);
   });
 });
 

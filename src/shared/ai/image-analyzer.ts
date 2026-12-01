@@ -5,6 +5,24 @@ export const MAX_IMAGES_PER_SIDE = 4;
 const GEMINI_TIMEOUT_MS = 45_000;
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
+/** Analyzer failure carrying whether a retry can possibly help. */
+export class ImageAnalyzerError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+    readonly status?: number,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "ImageAnalyzerError";
+  }
+}
+
+/** 429 and 5xx are transient; other 4xx (bad request, auth, not found) are not. */
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
 export interface RevisitAnalysisInput {
   ncDescription: string;
   roomName: string;
@@ -68,24 +86,35 @@ export class GeminiImageAnalyzer implements ImageAnalyzer {
       signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
       redirect: "error",
     });
-    if (!res.ok) throw new Error(`Image download failed: ${res.status}`);
+    if (!res.ok) throw new ImageAnalyzerError(`Image download failed: ${res.status}`, true, res.status);
     const declared = Number(res.headers.get("content-length"));
     if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
-      throw new Error("Image too large.");
+      throw new ImageAnalyzerError("Image too large.", false);
     }
     const mimeType = res.headers.get("content-type")?.split(";")[0] ?? "image/jpeg";
     const buf = await res.arrayBuffer();
-    if (buf.byteLength > MAX_IMAGE_BYTES) throw new Error("Image too large.");
+    if (buf.byteLength > MAX_IMAGE_BYTES) throw new ImageAnalyzerError("Image too large.", false);
     const data = Buffer.from(buf).toString("base64");
     return { inline_data: { mime_type: mimeType, data } };
   }
 
   async analyzeRevisit(input: RevisitAnalysisInput): Promise<RevisitAnalysis> {
-    if (!env.IMAGE_ANALIZER) throw new Error("IMAGE_ANALIZER is not configured.");
+    try {
+      return await this.run(input);
+    } catch (err) {
+      if (err instanceof ImageAnalyzerError) throw err;
+      // Network errors, timeouts/aborts, invalid JSON/schema from the model: transient.
+      const message = err instanceof Error ? err.message : String(err);
+      throw new ImageAnalyzerError(`Image analysis failed: ${message}`, true, undefined, { cause: err });
+    }
+  }
+
+  private async run(input: RevisitAnalysisInput): Promise<RevisitAnalysis> {
+    if (!env.IMAGE_ANALIZER) throw new ImageAnalyzerError("IMAGE_ANALIZER is not configured.", false);
     const before = input.beforeUrls.slice(0, MAX_IMAGES_PER_SIDE);
     const after = input.afterUrls.slice(0, MAX_IMAGES_PER_SIDE);
     if (before.length === 0 || after.length === 0) {
-      throw new Error("Both before and after images are required.");
+      throw new ImageAnalyzerError("Both before and after images are required.", false);
     }
 
     const [beforeParts, afterParts] = await Promise.all([
@@ -115,13 +144,15 @@ export class GeminiImageAnalyzer implements ImageAnalyzer {
       }),
       signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
     });
-    if (!res.ok) throw new Error(`Gemini request failed: ${res.status}`);
+    if (!res.ok) {
+      throw new ImageAnalyzerError(`Gemini request failed: ${res.status}`, isRetryableStatus(res.status), res.status);
+    }
 
     const body = (await res.json()) as {
       candidates?: { content?: { parts?: { text?: string }[] } }[];
     };
     const text = body.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) throw new Error("Gemini returned no content.");
+    if (!text) throw new ImageAnalyzerError("Gemini returned no content.", true);
     return parseRevisitAnalysis(text);
   }
 }

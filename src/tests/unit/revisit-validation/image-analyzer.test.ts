@@ -10,6 +10,7 @@ import {
   GeminiImageAnalyzer,
   MAX_IMAGES_PER_SIDE,
   MAX_IMAGE_BYTES,
+  ImageAnalyzerError,
 } from "../../../shared/ai/image-analyzer.js";
 
 const input = {
@@ -135,5 +136,44 @@ describe("GeminiImageAnalyzer", () => {
       new Response(new Uint8Array(MAX_IMAGE_BYTES + 1), { status: 200, headers: { "content-type": "image/jpeg" } }),
     ) as unknown as typeof fetch;
     await expect(new GeminiImageAnalyzer(f).analyzeRevisit(input)).rejects.toThrow(/too large/);
+  });
+});
+
+describe("ImageAnalyzerError classification", () => {
+  const run = (f: typeof fetch) => new GeminiImageAnalyzer(f).analyzeRevisit(input).catch((e) => e);
+
+  it.each([429, 500, 503])("HTTP %i is retryable", async (status) => {
+    const e = await run(fakeFetch({}, status));
+    expect(e).toBeInstanceOf(ImageAnalyzerError);
+    expect(e.retryable).toBe(true);
+    expect(e.status).toBe(status);
+  });
+
+  it.each([400, 401, 403, 404])("HTTP %i is not retryable", async (status) => {
+    const e = await run(fakeFetch({}, status));
+    expect(e).toBeInstanceOf(ImageAnalyzerError);
+    expect(e.retryable).toBe(false);
+  });
+
+  it("network errors and timeouts are retryable", async () => {
+    const e1 = await run(vi.fn(async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch);
+    expect(e1).toBeInstanceOf(ImageAnalyzerError);
+    expect(e1.retryable).toBe(true);
+    const e2 = await run(vi.fn(async () => { throw new DOMException("timeout", "TimeoutError"); }) as unknown as typeof fetch);
+    expect(e2.retryable).toBe(true);
+  });
+
+  it("image download failure, empty content and invalid model JSON are retryable", async () => {
+    const dl = await run(vi.fn(async () => new Response("", { status: 404 })) as unknown as typeof fetch);
+    expect(dl.retryable).toBe(true);
+    expect((await run(fakeFetch({ candidates: [] }))).retryable).toBe(true);
+    const bad = { candidates: [{ content: { parts: [{ text: "not json" }] } }] };
+    expect((await run(fakeFetch(bad))).retryable).toBe(true);
+  });
+
+  it("missing images are not retryable", async () => {
+    const e = await new GeminiImageAnalyzer(fakeFetch(goodBody)).analyzeRevisit({ ...input, afterUrls: [] }).catch((x) => x);
+    expect(e).toBeInstanceOf(ImageAnalyzerError);
+    expect(e.retryable).toBe(false);
   });
 });

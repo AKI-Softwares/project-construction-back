@@ -5,7 +5,9 @@ import { sendPushToUsers } from "../../shared/push/push-notification.js";
 import { runInBackground } from "../../shared/infra/background.js";
 import {
   GeminiImageAnalyzer,
+  ImageAnalyzerError,
   type ImageAnalyzer,
+  type RevisitAnalysis,
 } from "../../shared/ai/image-analyzer.js";
 import type { RevisitValidationHook } from "../../shared/ai/revisit-validation-hook.js";
 import {
@@ -24,14 +26,32 @@ export const MAX_ATTEMPTS = 3;
 export const MAX_REVISIT_PHOTOS = 5;
 export const STALE_PENDING_MINUTES = 5;
 const RETRY_BATCH = 20;
+const LIST_RETRIGGER_BATCH = 5;
+export const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [2000, 5000];
 const STALE_REVIEW_MESSAGE = "Validation is no longer awaiting human review.";
 
+export interface RevisitValidationServiceOptions {
+  /** Wait between in-process retries. Injectable so tests never really wait. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Delay before the 2nd, 3rd... attempt. The last value repeats if attempts exceed the list. */
+  retryDelaysMs?: readonly number[];
+}
+
+const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 export class RevisitValidationService implements RevisitValidationHook {
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly retryDelaysMs: readonly number[];
+
   constructor(
     private readonly repo: RevisitValidationRepository,
     private readonly analyzer: ImageAnalyzer = new GeminiImageAnalyzer(),
     private readonly threshold: number = env.AI_VALIDATION_CONFIDENCE,
-  ) {}
+    options: RevisitValidationServiceOptions = {},
+  ) {
+    this.sleep = options.sleep ?? realSleep;
+    this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  }
 
   // ---- hook used by visit.service ----
 
@@ -79,14 +99,30 @@ export class RevisitValidationService implements RevisitValidationHook {
       await this.repo.setNeedsHuman(v.id, "PENDING_AI");
       return;
     }
-    try {
-      const result = await this.analyzer.analyzeRevisit({
-        ncDescription: v.nonConformity.description,
-        roomName: rs.apartmentRoom.name,
-        serviceName: rs.service.name,
-        beforeUrls,
-        afterUrls,
-      });
+    const input = {
+      ncDescription: v.nonConformity.description,
+      roomName: rs.apartmentRoom.name,
+      serviceName: rs.service.name,
+      beforeUrls,
+      afterUrls,
+    };
+
+    let attempts = v.attempts;
+    let failures = 0;
+    while (attempts < MAX_ATTEMPTS) {
+      let result: RevisitAnalysis;
+      try {
+        result = await this.analyzer.analyzeRevisit(input);
+      } catch (err) {
+        console.error(`[revisit-validation] analysis failed for ${v.id}:`, err);
+        const retryable = !(err instanceof ImageAnalyzerError) || err.retryable;
+        attempts = await this.repo.incrementAttempts(v.id);
+        failures++;
+        if (!retryable || attempts >= MAX_ATTEMPTS) break;
+        const delays = this.retryDelaysMs;
+        await this.sleep(delays[Math.min(failures - 1, delays.length - 1)] ?? 0);
+        continue;
+      }
 
       if (decideValidation(result, this.threshold) === "AI_APPROVED") {
         const applied = await this.repo.applyApproval({
@@ -111,11 +147,10 @@ export class RevisitValidationService implements RevisitValidationHook {
       } else {
         await this.repo.setNeedsHuman(v.id, "PENDING_AI", result);
       }
-    } catch (err) {
-      console.error(`[revisit-validation] analysis failed for ${v.id}:`, err);
-      const attempts = await this.repo.incrementAttempts(v.id);
-      if (attempts >= MAX_ATTEMPTS) await this.repo.setNeedsHuman(v.id, "PENDING_AI");
+      return;
     }
+    // Out of attempts (or non-retryable): never leave the row in PENDING_AI because of an AI failure.
+    await this.repo.setNeedsHuman(v.id, "PENDING_AI");
   }
 
   async retryPending(): Promise<{ processed: number }> {
@@ -134,7 +169,20 @@ export class RevisitValidationService implements RevisitValidationHook {
   // ---- admin review ----
 
   async list(companyId: number, status?: RevisitStatus) {
-    return this.repo.list(companyId, status);
+    const rows = await this.repo.list(companyId, status);
+    await this.retriggerStale(companyId);
+    return rows;
+  }
+
+  /** Recovers rows left in PENDING_AI (e.g. the function was killed mid-analysis) without needing a cron. */
+  private async retriggerStale(companyId: number): Promise<void> {
+    try {
+      const olderThan = new Date(Date.now() - STALE_PENDING_MINUTES * 60_000);
+      const stale = await this.repo.findStalePending(olderThan, LIST_RETRIGGER_BATCH, companyId);
+      for (const { id } of stale) runInBackground(this.analyze(id));
+    } catch (err) {
+      console.error("[revisit-validation] stale re-trigger failed:", err);
+    }
   }
 
   private async loadForReview(id: number, companyId: number) {

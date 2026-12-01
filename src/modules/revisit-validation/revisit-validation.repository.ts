@@ -236,9 +236,13 @@ export class RevisitValidationRepository {
     return r.count > 0;
   }
 
-  async findStalePending(olderThan: Date, limit: number) {
+  async findStalePending(olderThan: Date, limit: number, companyId?: number) {
     return prisma.revisitValidation.findMany({
-      where: { status: "PENDING_AI", updatedAt: { lt: olderThan } },
+      where: {
+        status: "PENDING_AI",
+        updatedAt: { lt: olderThan },
+        ...(companyId !== undefined && { companyId }),
+      },
       select: { id: true },
       orderBy: { updatedAt: "asc" },
       take: limit,
