@@ -148,3 +148,43 @@ describe("finalize", () => {
     ]);
   });
 });
+
+describe("getVisitGrouped revisit fields", () => {
+  function detail(extra: Record<string, unknown>) {
+    const v = visitOf("REINSPECTION");
+    return {
+      ...v,
+      items: [
+        {
+          ...v.items[0],
+          checklistItem: {
+            apartmentRoomService: {
+              apartmentRoom: { id: 1, name: "Room" },
+              service: { id: 1, name: "Service" },
+            },
+          },
+          ...extra,
+        },
+      ],
+    };
+  }
+
+  it("maps revisitPhotos and revisitValidation onto each item", async () => {
+    const repo = makeRepo(detail({
+      revisitPhotos: [{ id: 3, url: "https://x/a.jpg" }, { id: 4, url: "https://x/b.jpg" }],
+      revisitValidation: { status: "NEEDS_HUMAN" },
+    }));
+    const res = await new VisitService(repo).getVisitGrouped(1, 1);
+    const item = res.rooms[0]?.items[0];
+    expect(item?.revisitPhotos).toEqual([{ id: 3, url: "https://x/a.jpg" }, { id: 4, url: "https://x/b.jpg" }]);
+    expect(item?.revisitValidation).toEqual({ status: "NEEDS_HUMAN" });
+  });
+
+  it("returns [] and null when the item has none", async () => {
+    const repo = makeRepo(detail({}));
+    const res = await new VisitService(repo).getVisitGrouped(1, 1);
+    const item = res.rooms[0]?.items[0];
+    expect(item?.revisitPhotos).toEqual([]);
+    expect(item?.revisitValidation).toBeNull();
+  });
+});

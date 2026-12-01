@@ -29,6 +29,10 @@ type GroupedItem = {
     createdAt: Date;
     photos: { id: number; url: string; uploadedAt: Date }[];
   } | null;
+  revisitPhotos: { id: number; url: string }[];
+  revisitValidation: {
+    status: "PENDING_AI" | "AI_APPROVED" | "NEEDS_HUMAN" | "HUMAN_APPROVED" | "HUMAN_REJECTED";
+  } | null;
 };
 
 type GroupedRoom = {
@@ -73,6 +77,8 @@ function groupByRoom(items: VisitItemRaw[]): GroupedRoom[] {
             photos: item.nonConformity.photos,
           }
         : null,
+      revisitPhotos: item.revisitPhotos ?? [],
+      revisitValidation: item.revisitValidation ?? null,
     });
   }
 

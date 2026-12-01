@@ -91,6 +91,7 @@ const VISIT_DETAIL_SELECT = {
         },
       },
       revisitValidation: { select: { status: true } },
+      revisitPhotos: { select: { id: true, url: true }, orderBy: { id: "asc" } },
       nonConformity: {
         select: {
           id: true,
